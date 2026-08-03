@@ -1,0 +1,140 @@
+#!/bin/bash
+# Code o'clox command-line entry point for a cloned checkout.
+#
+# Creates a local virtualenv on first run, then manages the menu-bar app as
+# a per-user launchd agent so it keeps running across logins.
+
+set -euo pipefail
+
+readonly VERSION="1.0.0"
+readonly LABEL="com.ieffai.codeoclox"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly VENV="$SCRIPT_DIR/.venv"
+readonly AGENT_PATH="$HOME/Library/LaunchAgents/$LABEL.plist"
+readonly LOG_DIR="$HOME/Library/Logs/CodeOClox"
+readonly DOMAIN="gui/$(id -u)"
+
+die() {
+    printf 'code-oclox: %s\n' "$*" >&2
+    exit 1
+}
+
+ensure_venv() {
+    [[ "$(uname -s)" == "Darwin" ]] || die "Code o'clox runs on macOS only."
+    if [[ ! -x "$VENV/bin/python3" ]]; then
+        printf "Setting up Code o'clox (first run)…\n"
+        python3 -m venv "$VENV"
+        "$VENV/bin/pip" install --quiet -r "$SCRIPT_DIR/requirements.txt"
+    fi
+}
+
+write_launch_agent() {
+    mkdir -p "$(dirname "$AGENT_PATH")" "$LOG_DIR"
+    local mock_entries=''
+    local mock_environment=''
+    if [[ -n "${CODE_OCLOX_MOCK_429:-}" ]]; then
+        mock_entries="
+    <key>CODE_OCLOX_MOCK_429</key>
+    <string>$CODE_OCLOX_MOCK_429</string>"
+    fi
+    if [[ -n "${CODE_OCLOX_MOCK_NO_AUTH:-}" ]]; then
+        mock_entries+="
+    <key>CODE_OCLOX_MOCK_NO_AUTH</key>
+    <string>$CODE_OCLOX_MOCK_NO_AUTH</string>"
+    fi
+    if [[ -n "$mock_entries" ]]; then
+        mock_environment="
+  <key>EnvironmentVariables</key>
+  <dict>$mock_entries
+  </dict>"
+    fi
+    cat > "$AGENT_PATH" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$VENV/bin/python3</string>
+    <string>$SCRIPT_DIR/codeoclox.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>$SCRIPT_DIR</string>
+$mock_environment
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>$LOG_DIR/code-oclox.log</string>
+  <key>StandardErrorPath</key>
+  <string>$LOG_DIR/code-oclox.err.log</string>
+</dict>
+</plist>
+PLIST
+    plutil -lint "$AGENT_PATH" >/dev/null || die "Could not create a valid launchd configuration."
+}
+
+print_banner() {
+    local blue='' dim='' gray='' reset=''
+    if [[ -t 1 ]]; then
+        blue=$'\033[38;5;39m'
+        dim=$'\033[2m'
+        gray=$'\033[90m'
+        reset=$'\033[0m'
+    fi
+
+    printf '%s\n' "${blue}   ██████╗                         ${reset}"
+    printf '%s\n' "${blue}  ██╔════╝                         ${reset}"
+    printf '%s\n' "${blue}  ██║  ███╗                        ${reset}"
+    printf '%s\n' "${blue}  ██║   ██║                        ${reset}"
+    printf '%s\n' "${blue}  ╚██████╔╝                        ${reset}"
+    printf '%s\n' "${blue}   ╚═════╝                         ${reset}"
+    printf '%s\n' "${blue}Code o'clox${reset}  ${dim}v${VERSION}${reset}"
+    printf '%s\n' "${blue}Your Codex weekly limit, quietly visible.${reset}"
+    printf '\n'
+    printf '%s\n' "  ${gray}You can close this terminal now -- Code o'clox keeps running in the background.${reset}"
+    printf '\n'
+}
+
+start() {
+    ensure_venv
+    write_launch_agent
+    launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+    launchctl bootstrap "$DOMAIN" "$AGENT_PATH" || die "Could not register the menu-bar service."
+    if [[ -n "${CODE_OCLOX_MOCK_429:-}" ]]; then
+        printf 'Rate-limit mock enabled (429; Retry-After: %ss).\n' "$CODE_OCLOX_MOCK_429"
+    fi
+    if [[ -n "${CODE_OCLOX_MOCK_NO_AUTH:-}" ]]; then
+        printf 'No-authentication mock enabled.\n'
+    fi
+    print_banner
+}
+
+stop() {
+    launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+    printf "Stopped.\n"
+}
+
+case "${1:-}" in
+    start) [[ $# -eq 1 ]] || die "Usage: code-oclox start"; start ;;
+    stop)  [[ $# -eq 1 ]] || die "Usage: code-oclox stop"; stop ;;
+    --run-error-429)
+        [[ $# -eq 1 ]] || die "Usage: code-oclox --run-error-429"
+        export CODE_OCLOX_MOCK_429=60
+        start
+        ;;
+    --run-error-no-auth)
+        [[ $# -eq 1 ]] || die "Usage: code-oclox --run-error-no-auth"
+        export CODE_OCLOX_MOCK_NO_AUTH=1
+        start
+        ;;
+    ''|-h|--help|help)
+        printf "Usage: code-oclox start|stop|--run-error-429|--run-error-no-auth\n\nStart or stop Code o'clox in the macOS menu bar.\n" ;;
+    *) die "Unknown command: $1. Use: code-oclox start|stop|--run-error-429|--run-error-no-auth" ;;
+esac
